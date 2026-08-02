@@ -8,7 +8,7 @@ using BasisNetworkPlayer = Basis.Scripts.Networking.NetworkedAvatar.BasisNetwork
 using DeliveryMethod = Basis.Network.Core.DeliveryMethod;
 
 /// <summary>
-/// Spawns a copy of the owning player's avatar under this prop and keeps it in
+/// Spawns a copy of the deploying player's avatar under this prop and keeps it in
 /// sync every frame: bone pose, face blendshapes and outfit toggles (GameObject
 /// active / Renderer enabled). Everyone in the instance sees the same copy, and
 /// it can be picked up and carried around.
@@ -42,6 +42,11 @@ public sealed class CozyCloneController : MonoBehaviour
     private const int RefitInterval = 4;
     private int refitCountdown;
 
+    // How many polls to spend looking for the player who deployed the prop, one per
+    // RefitInterval frames. Generous, because a prop can finish loading before the player
+    // list has caught up with whoever spawned it.
+    private const int MaxCreatorPolls = 500;
+
     private Basis.Shims.BasisTransformSyncShim transformSync;
     private Basis.Shims.BasisBlendShapeSyncShim blendshapeSync;
 
@@ -58,6 +63,7 @@ public sealed class CozyCloneController : MonoBehaviour
     private int[] lastRendererEnabled;
     private int rendererCount;
 
+    [Tooltip("The prop's pickup sync component. Not read for the clone's identity; see FindCreatorUuid.")]
     public Basis.BasisNetworkBehaviour pickupNet;
     private Basis.BasisNetworkShim shim;
     private Basis.Shims.BasisAvatarShim avatarShim;
@@ -73,6 +79,9 @@ public sealed class CozyCloneController : MonoBehaviour
     private float lastPingTime;
     private bool sourceIsRemote;
     private int farPolls;
+    private string creatorUuid;
+    private bool waitingForCreator;
+    private int creatorPolls;
 
     private void Start()
     {
@@ -90,38 +99,124 @@ public sealed class CozyCloneController : MonoBehaviour
             grabCollider = box;
         }
 
-        // Grab the pickup's network component before adding our own shim. Both are
-        // BasisNetworkBehaviours and GetComponent only returns the first one.
+        // Our own network component, added on top of the ones the prop already carries. Used
+        // for the join and leave callbacks and for prop messages, not for deciding who to clone.
         shim = Basis.SafeUtil.MakeNetworkable(this);
         if (shim != null)
         {
             shim.NetworkMessageReceived += OnNetworkMessage;
-            shim.OwnershipTransfer += OnOwnershipTransfer;
-            shim.ServerOwnershipDestroyed += OwnershipDestroyed;
+            shim.PlayerJoined += OnPlayerJoined;
+            shim.PlayerLeft += OnPlayerLeft;
         }
 
         if (BasisNetworkConnection.LocalPlayerIsConnected)
         {
-            if (pickupNet.TryGetIdentifier(out BasisNetworkContentBase.BasisContentInformation information))
-            {
-                if (BasisNetworkPlayers.TryGetPlayerByUUID(information.UUIDOfCreator, out BasisNetworkPlayer player))
-                {
-                    if (player.IsLocal)
-                    {
-                        OwnedPlayer = player.Player;
-                        // We spawned it, so claim it and start cloning ourselves.
-                        shim.TakeOwnership();
-                        HookAvatar();
-                    }
-                }
-            }
+            waitingForCreator = true;
+            TryResolveCreator();
         }
         else
         {
-            OwnedPlayer = BasisLocalPlayer.Instance;
-            shim.TakeOwnership();
+            ClonedPlayer = BasisLocalPlayer.Instance;
             HookAvatar();
         }
+    }
+
+    /// <summary>
+    /// Find the player who deployed this prop and start cloning them. Returns false while that
+    /// isn't known yet; callers retry.
+    ///
+    /// Not driven off network ownership, which is what used to make this clone the wrong person:
+    /// the shim MakeNetworkable adds has no identity of its own, so it invents one, and the
+    /// server awards ownership of an invented id to whichever client asks about it first. The
+    /// creator UUID below is the same answer on every client with no race to lose.
+    /// </summary>
+    private bool TryResolveCreator()
+    {
+        creatorUuid = FindCreatorUuid();
+        // TryGetPlayerByUUID already treats a null or empty UUID as a miss.
+        if (!BasisNetworkPlayers.TryGetPlayerByUUID(creatorUuid, out BasisNetworkPlayer creator))
+        {
+            return false;
+        }
+
+        if (!creator.TryGetPlayer(out ClonedPlayer))
+        {
+            return false;
+        }
+
+        waitingForCreator = false;
+        Debug.Log("[CozyClone] Cloning the player who deployed this prop; they are "
+            + (ClonedPlayer.IsLocal ? "the local player." : "someone else in the instance."));
+        HookAvatar();
+        return true;
+    }
+
+    /// <summary>
+    /// The UUID of whoever deployed this prop, or null while it isn't available yet.
+    ///
+    /// Every content component on the prop has content information, but only one of them has the
+    /// spawn's: BasisNetworkSpawnItem gives it to the first one on the object, which here is the
+    /// BasisProp marker rather than pickupNet. The rest fall back to making up an identifier from
+    /// their hierarchy path, and that fallback leaves the creator empty. So this scans for one
+    /// that actually names a creator instead of trusting a particular component to have it.
+    /// </summary>
+    private string FindCreatorUuid()
+    {
+        BasisNetworkContentBase[] content = GetComponents<BasisNetworkContentBase>();
+        int count = content != null ? content.Length : 0;
+        for (int i = 0; i < count; i++)
+        {
+            BasisNetworkContentBase candidate = content[i];
+            if (candidate == null)
+            {
+                continue;
+            }
+            if (!candidate.TryGetIdentifier(out BasisNetworkContentBase.BasisContentInformation information))
+            {
+                continue;
+            }
+            if (string.IsNullOrEmpty(information.UUIDOfCreator))
+            {
+                continue;
+            }
+            return information.UUIDOfCreator;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Out of retries, so say which of the two ways this failed, and list what each content
+    /// component on the prop is holding. A component with a creator but no matching player means
+    /// they left; no creator anywhere means the prop never came through the network spawn path,
+    /// and the made-up identifiers (a hierarchy path rather than a spawn ID) are the tell.
+    /// </summary>
+    private void LogCreatorGiveUp()
+    {
+        string reason = string.IsNullOrEmpty(creatorUuid)
+            ? "nothing on the prop says who deployed it"
+            : "the player who deployed it (" + creatorUuid + ") never turned up in this instance";
+
+        string report = "";
+        BasisNetworkContentBase[] content = GetComponents<BasisNetworkContentBase>();
+        int count = content != null ? content.Length : 0;
+        for (int i = 0; i < count; i++)
+        {
+            BasisNetworkContentBase candidate = content[i];
+            if (candidate == null)
+            {
+                continue;
+            }
+            if (!candidate.TryGetIdentifier(out BasisNetworkContentBase.BasisContentInformation information))
+            {
+                report += "\n    no identifier yet";
+                continue;
+            }
+            report += "\n    ID '" + information.LoadedNetID + "', deployed by "
+                + (string.IsNullOrEmpty(information.UUIDOfCreator) ? "nobody it knows of" : information.UUIDOfCreator);
+        }
+
+        Debug.LogWarning("[CozyClone] Giving up on cloning anyone: " + reason + "."
+            + "\n  What the prop's content components are holding:" + report);
     }
 
     /// <summary>
@@ -138,19 +233,36 @@ public sealed class CozyCloneController : MonoBehaviour
     }
 
     /// <summary>
-    /// Someone else grabbed the prop. Whoever owns it is who we clone, so rebuild
-    /// against the new owner's avatar.
+    /// Someone joined. Catches the case where the prop loads before the player who deployed it
+    /// does; the poll in LateUpdate covers everyone who was already here.
     /// </summary>
-    public void OnOwnershipTransfer(BasisNetworkPlayer NetNewOwner)
+    private void OnPlayerJoined(BasisNetworkPlayer player)
     {
-        if (NetNewOwner.TryGetPlayer(out OwnedPlayer))
+        if (torndown || !waitingForCreator)
         {
-            HookAvatar();
+            return;
+        }
+        TryResolveCreator();
+    }
+
+    /// <summary>
+    /// Someone left. If it's the player we're cloning there's nothing left to mirror, so tear
+    /// the copy down. The prop itself stays if it was spawned to persist.
+    /// </summary>
+    private void OnPlayerLeft(BasisNetworkPlayer player)
+    {
+        if (torndown || player == null || ClonedPlayer == null)
+        {
+            return;
+        }
+        if (player.TryGetPlayer(out IBasisPlayer left) && left == ClonedPlayer)
+        {
+            ReleaseClonedPlayer();
         }
     }
 
     /// <summary>
-    /// Subscribe to the owning player's avatar-ready callback so the clone and its
+    /// Subscribe to the cloned player's avatar-ready callback so the clone and its
     /// cached arrays get rebuilt when their avatar loads, instead of polling for it.
     ///
     /// OnAvatarReady is a delegate property rather than a real C# event, which is the
@@ -159,7 +271,7 @@ public sealed class CozyCloneController : MonoBehaviour
     /// </summary>
     private void HookAvatar()
     {
-        if (OwnedPlayer == null)
+        if (ClonedPlayer == null)
         {
             return;
         }
@@ -171,14 +283,14 @@ public sealed class CozyCloneController : MonoBehaviour
 
         // The shim has to live on the avatar's GameObject, so there's nothing to hook
         // until the avatar exists. Try the build anyway (it bails safely) and let a
-        // later HookAvatar from an ownership transfer pick things up.
-        if (OwnedPlayer.BasisAvatar == null || OwnedPlayer.BasisAvatar.Animator == null)
+        // later HookAvatar from the switch watcher pick things up.
+        if (ClonedPlayer.BasisAvatar == null || ClonedPlayer.BasisAvatar.Animator == null)
         {
             GenerateClone();
             return;
         }
 
-        GameObject avatarObject = OwnedPlayer.BasisAvatar.Animator.gameObject;
+        GameObject avatarObject = ClonedPlayer.BasisAvatar.Animator.gameObject;
         Basis.Shims.BasisAvatarShim shimOnAvatar = avatarObject.GetComponent<Basis.Shims.BasisAvatarShim>();
         if (shimOnAvatar == avatarShim)
         {
@@ -214,14 +326,14 @@ public sealed class CozyCloneController : MonoBehaviour
     }
 
     /// <summary>
-    /// Hook the avatar-switch notification for the current OwnedPlayer, once per
+    /// Hook the avatar-switch notification for the current ClonedPlayer, once per
     /// player. OnAvatarSwitched on the player is a real C# event, which the sandbox
     /// can't subscribe to, so the shim does it natively and re-exposes it as a
     /// delegate we can add to.
     /// </summary>
     private void EnsureSwitchWatcher()
     {
-        if (switchWatcherPlayer == OwnedPlayer)
+        if (switchWatcherPlayer == ClonedPlayer)
         {
             return;
         }
@@ -233,7 +345,7 @@ public sealed class CozyCloneController : MonoBehaviour
             avatarSwitchWatcher = null;
         }
 
-        switchWatcherPlayer = OwnedPlayer;
+        switchWatcherPlayer = ClonedPlayer;
         if (switchWatcherPlayer != null)
         {
             avatarSwitchWatcher = new Basis.Shims.BasisAvatarSwitchShim(switchWatcherPlayer);
@@ -254,15 +366,19 @@ public sealed class CozyCloneController : MonoBehaviour
         HookAvatar();
     }
 
-    public IBasisPlayer OwnedPlayer;
+    /// <summary>
+    /// The player this prop mirrors: whoever deployed it. Set once resolved and only
+    /// cleared when they leave; grabbing the prop doesn't retarget it.
+    /// </summary>
+    public IBasisPlayer ClonedPlayer;
 
     /// <summary>
-    /// The server dropped the ownership record (the owner left, usually). Nobody to
-    /// clone any more, so unhook everything and tear the copy down.
+    /// Nobody left to clone, so unhook everything and tear the copy down.
     /// </summary>
-    public void OwnershipDestroyed()
+    private void ReleaseClonedPlayer()
     {
-        OwnedPlayer = null;
+        ClonedPlayer = null;
+        waitingForCreator = false;
         if (avatarShim != null)
         {
             avatarShim.OnAvatarReady -= OnAvatarReady;
@@ -495,9 +611,10 @@ public sealed class CozyCloneController : MonoBehaviour
     }
 
     /// <summary>
-    /// The only per-frame work this script does, and on most frames it's a null check and a
-    /// decrement. Every RefitInterval frames the grab box gets refitted so it keeps up with
-    /// the pose.
+    /// The only per-frame work this script does, and on most frames it's a decrement and a
+    /// compare. Every RefitInterval frames the grab box gets refitted so it keeps up with
+    /// the pose, and the same cadence retries resolving the player who deployed the prop
+    /// while that's still outstanding.
     ///
     /// Don't add continuous copying here. Pose belongs in transformSync and face shapes in
     /// blendshapeSync, both of which run natively. Everything in this script goes through
@@ -506,30 +623,45 @@ public sealed class CozyCloneController : MonoBehaviour
     /// </summary>
     private void LateUpdate()
     {
-        if (cloneRoot == null)
-        {
-            return;
-        }
         refitCountdown--;
         if (refitCountdown > 0)
         {
             return;
         }
         refitCountdown = RefitInterval;
+
+        if (waitingForCreator)
+        {
+            creatorPolls++;
+            if (creatorPolls > MaxCreatorPolls)
+            {
+                waitingForCreator = false;
+                LogCreatorGiveUp();
+            }
+            else
+            {
+                TryResolveCreator();
+            }
+        }
+
+        if (cloneRoot == null)
+        {
+            return;
+        }
         FitGrabCollider();
     }
 
     private void BuildClone()
     {
-        // OwnedPlayer isn't set until ownership resolves, and on the offline/spawn path
-        // their avatar may still be loading. Nothing to clone yet either way.
-        if (OwnedPlayer == null || OwnedPlayer.BasisAvatar == null || OwnedPlayer.BasisAvatar.Animator == null)
+        // ClonedPlayer isn't set until the prop's creator resolves, and their avatar may
+        // still be loading after that. Nothing to clone yet either way.
+        if (ClonedPlayer == null || ClonedPlayer.BasisAvatar == null || ClonedPlayer.BasisAvatar.Animator == null)
         {
-            Debug.LogWarning("[CozyClone] No owned player/avatar yet; deferring clone build.");
+            Debug.LogWarning("[CozyClone] No cloned player/avatar yet; deferring clone build.");
             return;
         }
 
-        var sourceRoot = OwnedPlayer.BasisAvatar.Animator.gameObject;
+        var sourceRoot = ClonedPlayer.BasisAvatar.Animator.gameObject;
 
         // The sandbox routes Instantiate through the content sanitizer, so what comes back
         // is already parented under displayRoot with the non-whitelisted components
@@ -557,7 +689,7 @@ public sealed class CozyCloneController : MonoBehaviour
         boneCount = sourceBones.Length;
 
         headSubtree = new int[boneCount];
-        Animator sourceAnimator = OwnedPlayer.BasisAvatar.Animator;
+        Animator sourceAnimator = ClonedPlayer.BasisAvatar.Animator;
         Transform headBone = sourceAnimator != null ? sourceAnimator.GetBoneTransform(HumanBodyBones.Head) : null;
         if (headBone != null)
         {
@@ -569,7 +701,7 @@ public sealed class CozyCloneController : MonoBehaviour
             }
         }
 
-        SetHeadscale(OwnedPlayer, cloneRoot.GetComponent<Animator>());
+        SetHeadscale(ClonedPlayer, cloneRoot.GetComponent<Animator>());
         // Has to happen here. StripCloneComponents already called Destroy on the clone's
         // Animator and that doesn't take effect until the end of the frame, so this is the
         // last chance to ask it for humanoid bones. The Transforms it hands back stay valid.
@@ -882,6 +1014,8 @@ public sealed class CozyCloneController : MonoBehaviour
         if (shim != null)
         {
             shim.NetworkMessageReceived -= OnNetworkMessage;
+            shim.PlayerJoined -= OnPlayerJoined;
+            shim.PlayerLeft -= OnPlayerLeft;
         }
         if (avatarShim != null)
         {

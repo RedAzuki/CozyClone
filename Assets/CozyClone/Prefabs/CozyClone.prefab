@@ -48,7 +48,7 @@ Rigidbody:
   m_GameObject: {fileID: 8240558233404733704}
   serializedVersion: 5
   m_Mass: 1
-  m_LinearDamping: 2.7
+  m_LinearDamping: 2
   m_AngularDamping: 1
   m_CenterOfMass: {x: 0, y: 0, z: 0}
   m_InertiaTensor: {x: 1, y: 1, z: 1}
@@ -137,6 +137,8 @@ MonoBehaviour:
   interactEndLinearVelocityMultiplier: 1
   minAngularVelocity: 0.5
   interactEndAngularVelocityMultiplier: 1
+  throwWindowSeconds: 0.05
+  throwLookbackSeconds: 0.15
   RigidRef: {fileID: 3237790139509511766}
   InputConstraint:
     rid: 3006017062152437915
@@ -211,6 +213,16 @@ MonoBehaviour:
     AssetBundleDescription: 'A prop for BasisVR that clones your avatar '
     AssetBundleIcon: {fileID: 2800000, guid: aff40a1446c527eeba3e02f96888856d, type: 3}
     Tags: []
+    ContentGroupId: 416b82e442d94e0a9e72d270aabee0f720260802
+  SpawnMetaData:
+    Placement: 2
+    Hand: 0
+    HasCustomDistance: 0
+    Distance: 1.5
+    HasCustomScale: 0
+    UniformScale: 1
+    AlignToSurface: 1
+    FaceThePlayer: 1
 --- !u!114 &522666610777177681
 MonoBehaviour:
   m_ObjectHideFlags: 0
