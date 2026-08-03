@@ -21,7 +21,7 @@ using DeliveryMethod = Basis.Network.Core.DeliveryMethod;
 public sealed class CozyCloneController : MonoBehaviour
 {
     [Header("Wiring")]
-    [Tooltip("Anchor the avatar copy hangs under. Its rotation lays the copy onto the prop; its scale is driven by this script.")]
+    [Tooltip("Anchor the avatar copy hangs under. Its position offsets the copy from the prop origin (the copy's feet sit at the anchor); its rotation is deliberately ignored, see BuildClone.")]
     public Transform displayRoot;
 
     [Header("Display")]
@@ -678,8 +678,22 @@ public sealed class CozyCloneController : MonoBehaviour
 
         // Sit the copy on the anchor, keeping the source avatar's root scale.
         cloneTransform.localPosition = Vector3.zero;
-        cloneTransform.localRotation = Quaternion.identity;
         cloneTransform.localScale = sourceRoot.transform.localScale;
+
+        // Orientation comes from the prop root and nothing else, so it stands the way the prop
+        // points: upright and facing whoever deployed it, because the spawn rotation the library
+        // computes is upright and FaceThePlayer is set on BasisProp.
+        //
+        // Taking it from the prop root rather than inheriting the anchor's is what keeps every
+        // client in agreement. The prop root's rotation is the one piece of this the network
+        // actually carries (BasisPickupSyncNetworking syncs it), so deriving from it means the
+        // copy can't be lying down on the deploying client and standing up on everyone else's.
+        // The anchor's own rotation is dropped: whatever it is, it would be a second, unsynced
+        // source of orientation, and a -90 X on it is exactly what used to lay the copy down.
+        //
+        // The source avatar's rotation is dropped for the same reason. It is the deploying
+        // player's live facing, which is only correct on their own client.
+        cloneTransform.rotation = transform.rotation;
 
         List<Transform> src = new List<Transform>();
         List<Transform> dst = new List<Transform>();
@@ -738,6 +752,14 @@ public sealed class CozyCloneController : MonoBehaviour
         Debug.Log("[CozyClone] Clone copy built: " + boneCount + " bones, " + meshCount
             + " skinned meshes; " + transformSync.PairCount + " pairs + "
             + blendshapeSync.MeshCount + " blendshape meshes driven natively.");
+
+        // Orientation trail. Every client should print the same propRoot and clone values for a
+        // given prop; if two clients disagree, whichever line differs says which layer drifted
+        // (propRoot = the networked pose, anchor = prefab content, clone = what gets rendered).
+        Debug.Log("[CozyClone] Orientation: propRoot=" + transform.rotation
+            + " anchorLocal=" + displayRoot.localRotation
+            + " clone=" + cloneTransform.rotation
+            + " (source avatar was " + (ClonedPlayer.IsLocal ? "local" : "remote") + ")");
     }
 
     /// <summary>
