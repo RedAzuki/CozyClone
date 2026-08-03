@@ -29,6 +29,10 @@ public sealed class CozyCloneController : MonoBehaviour
     private const float HiddenScaleSqr = 1e-6f;
     private const float BlendshapeEpsilon = 0.01f;
 
+    // Shortest hip/shoulder span worth reading a heading off, squared. Well under any real avatar's
+    // (a hip span is tens of centimetres) and above the noise on a body folded side-on to the floor.
+    private const float FacingEpsilonSqr = 1e-6f;
+
     private GameObject cloneRoot;
 
     private Transform[] sourceBones;
@@ -680,20 +684,35 @@ public sealed class CozyCloneController : MonoBehaviour
         cloneTransform.localPosition = Vector3.zero;
         cloneTransform.localScale = sourceRoot.transform.localScale;
 
-        // Orientation comes from the prop root and nothing else, so it stands the way the prop
-        // points: upright and facing whoever deployed it, because the spawn rotation the library
-        // computes is upright and FaceThePlayer is set on BasisProp.
+        // Stand the copy up facing the way the prop points. The prop root's rotation is the only
+        // part of this the network carries (BasisPickupSyncNetworking syncs it), so every client
+        // that agrees on the prop agrees on the copy, and BasisProp's FaceThePlayer aims it at
+        // whoever deployed it. The anchor's own rotation is deliberately not inherited: it would
+        // be a second, unsynced source of orientation, and a -90 X on it is what used to lay the
+        // copy down.
         //
-        // Taking it from the prop root rather than inheriting the anchor's is what keeps every
-        // client in agreement. The prop root's rotation is the one piece of this the network
-        // actually carries (BasisPickupSyncNetworking syncs it), so deriving from it means the
-        // copy can't be lying down on the deploying client and standing up on everyone else's.
-        // The anchor's own rotation is dropped: whatever it is, it would be a second, unsynced
-        // source of orientation, and a -90 X on it is exactly what used to lay the copy down.
+        // Getting there is not just "copy the prop's rotation", because the bones below are copied
+        // in LOCAL space: the copy reproduces the source avatar's pose relative to the SOURCE's
+        // animator root, so wherever that root points leaks into the result. On the deploying
+        // player's own client that root is their real facing. On everyone else's it is
+        // BasisRemoteAvatarDriver's derived one — hipsWorldRot * conj(tposeHipsLocalRot), which its
+        // own comment calls an approximation that "assumes hips is effectively a child of root".
+        // Any rig with an Armature node between root and hips (the usual Blender export) breaks
+        // that assumption, and the leftover shows up as a constant rotation, 90 degrees about X for
+        // the common case. The remote avatar itself still looks right because Basis snaps its hips
+        // in world space, which cancels the error; a copy that re-anchors the pose can't rely on
+        // that, so the error landed straight in the copy's orientation on every client except the
+        // deploying player's.
         //
-        // The source avatar's rotation is dropped for the same reason. It is the deploying
-        // player's live facing, which is only correct on their own client.
-        cloneTransform.rotation = transform.rotation;
+        // So measure which way the body actually faces from bone world positions, which are
+        // correct on every client precisely because the visible avatar is, and cancel the root out
+        // against that. The copy's body then lands on the prop's rotation exactly, whatever the
+        // source root happened to be doing.
+        Quaternion sourceRootRotation = sourceRoot.transform.rotation;
+        bool measuredFacing = TryMeasureBodyFacing(ClonedPlayer.BasisAvatar.Animator, out Quaternion sourceFacing);
+        cloneTransform.rotation = measuredFacing
+            ? transform.rotation * Quaternion.Inverse(sourceFacing) * sourceRootRotation
+            : transform.rotation;
 
         List<Transform> src = new List<Transform>();
         List<Transform> dst = new List<Transform>();
@@ -753,11 +772,18 @@ public sealed class CozyCloneController : MonoBehaviour
             + " skinned meshes; " + transformSync.PairCount + " pairs + "
             + blendshapeSync.MeshCount + " blendshape meshes driven natively.");
 
-        // Orientation trail. Every client should print the same propRoot and clone values for a
-        // given prop; if two clients disagree, whichever line differs says which layer drifted
-        // (propRoot = the networked pose, anchor = prefab content, clone = what gets rendered).
+        // Orientation trail. What has to match across clients is propRoot, plus measuredFacing being
+        // True on all of them: that pair is what puts the copy's BODY on the prop's rotation. The
+        // other three are expected to differ between the deploying client and everyone else —
+        // sourceRoot because a remote avatar's root is only approximated, correction because it
+        // cancels exactly that, and clone because it is the product of the two. measuredFacing=False
+        // means no humanoid mapping to measure and the correction was skipped, which is the one case
+        // that can still leave a client's copy turned the wrong way.
         Debug.Log("[CozyClone] Orientation: propRoot=" + transform.rotation
             + " anchorLocal=" + displayRoot.localRotation
+            + " sourceRoot=" + sourceRootRotation
+            + " measuredFacing=" + measuredFacing + " " + sourceFacing
+            + " correction=" + (measuredFacing ? Quaternion.Inverse(sourceFacing) * sourceRootRotation : Quaternion.identity)
             + " clone=" + cloneTransform.rotation
             + " (source avatar was " + (ClonedPlayer.IsLocal ? "local" : "remote") + ")");
     }
@@ -922,6 +948,60 @@ public sealed class CozyCloneController : MonoBehaviour
         {
             into.Add(t);
         }
+    }
+
+    /// <summary>
+    /// Which way the avatar's body faces in the world, as an upright rotation. Fails on a rig with
+    /// no usable humanoid mapping, or while the body is folded up enough that there's no heading to
+    /// read; BuildClone falls back to the prop's rotation on its own.
+    ///
+    /// Measured from the world POSITIONS of a pair of mirrored bones rather than from any bone's
+    /// rotation or the animator root. Positions are the one thing that's right on every client:
+    /// they have to be, or the avatar wouldn't look right either. Bone rotations carry each rig's
+    /// own bind offsets, and the animator root is only approximated on remote avatars, which is the
+    /// error this exists to cancel (see BuildClone).
+    ///
+    /// Deliberately yaw only, with world up rather than the spine direction. The copy is meant to
+    /// stand up, and any lean the player has is left in the pose where it belongs instead of
+    /// tipping the whole copy over.
+    /// </summary>
+    private bool TryMeasureBodyFacing(Animator animator, out Quaternion facing)
+    {
+        facing = Quaternion.identity;
+        if (animator == null)
+        {
+            return false;
+        }
+
+        // Hips first: legs stay put under arm poses. Shoulders are the fallback for a rig that
+        // mapped arms but not legs.
+        Transform left = animator.GetBoneTransform(HumanBodyBones.LeftUpperLeg);
+        Transform right = animator.GetBoneTransform(HumanBodyBones.RightUpperLeg);
+        if (left == null || right == null)
+        {
+            left = animator.GetBoneTransform(HumanBodyBones.LeftUpperArm);
+            right = animator.GetBoneTransform(HumanBodyBones.RightUpperArm);
+        }
+        if (left == null || right == null)
+        {
+            return false;
+        }
+
+        Vector3 across = right.position - left.position;
+        across.y = 0f;
+        if (across.sqrMagnitude < FacingEpsilonSqr)
+        {
+            return false;
+        }
+
+        Vector3 forward = Vector3.Cross(across.normalized, Vector3.up);
+        if (forward.sqrMagnitude < FacingEpsilonSqr)
+        {
+            return false;
+        }
+
+        facing = Quaternion.LookRotation(forward.normalized, Vector3.up);
+        return true;
     }
 
     private void SetHeadscale(IBasisPlayer player, Animator clone)
