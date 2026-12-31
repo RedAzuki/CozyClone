@@ -125,8 +125,8 @@ MonoBehaviour:
   GrabRadius: 0.15
   KinematicWhileInteracting: 1
   CanSelfSteal: 1
-  LerpToHandOnPickup: 1
-  WeldToHand: 1
+  LerpToHandOnPickup: 0
+  WeldToHand: 0
   ShowHighlightOnHover: 1
   DesktopRotateSpeed: 0.1
   DesktopZoopSpeed: 0.2
@@ -346,7 +346,6 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::CozyCloneController
   displayRoot: {fileID: 5739718908628735237}
-  pickupNet: {fileID: 522666610777177681}
 --- !u!114 &5929534644342660201
 MonoBehaviour:
   m_ObjectHideFlags: 0
